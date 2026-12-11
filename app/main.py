@@ -22,6 +22,9 @@ from totp import verify_totp
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-remote-access-lab"
 NO_STORE = {"Cache-Control": "no-store"}
+MAX_INT32 = 2147483647
+DUMMY_BCRYPT_HASH = "$2a$08$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"
+DUMMY_TOTP_SECRET = "LABDEMODUMMYSECR"
 
 logger = logging.getLogger("lab_app")
 app = FastAPI(title="Remote Access Demo Portal", docs_url=None, redoc_url=None, openapi_url=None)
@@ -144,11 +147,17 @@ def remote_login(body: LoginIn, request: Request):
             )
             account = cur.fetchone()
 
+        if not account:
+            # アカウントが存在しない場合でも bcrypt と TOTP の計算を実行し、処理時間差を抑える
+            with conn.cursor() as cur:
+                cur.execute("SELECT crypt(%s, %s)", (body.password, DUMMY_BCRYPT_HASH))
+        otp_ok = verify_totp(account["totp_secret"] if account else DUMMY_TOTP_SECRET, body.otp)
+
         if not account or not account["password_ok"]:
             decision = "denied_password"
         elif account["account_status"] != "active":
             decision = "denied_disabled"
-        elif not verify_totp(account["totp_secret"], body.otp):
+        elif not otp_ok:
             decision = "denied_mfa"
         else:
             decision = "allowed"
@@ -211,7 +220,7 @@ def read_file(share_name: str, file_id: int, request: Request, authorization: Op
     with get_conn() as conn:
         member = require_member(conn, authorization, "file_read", target, request)
         can_read, _ = share_acl(conn, member["group_name"], share_name)
-        if not can_read:
+        if not can_read or file_id < 1 or file_id > MAX_INT32:
             deny_forbidden(conn, member, "file_read", target, request)
         with conn.cursor() as cur:
             cur.execute(
@@ -231,7 +240,7 @@ def write_file(share_name: str, file_id: int, body: FileWriteIn, request: Reques
     with get_conn() as conn:
         member = require_member(conn, authorization, "file_write", target, request)
         _, can_write = share_acl(conn, member["group_name"], share_name)
-        if not can_write:
+        if not can_write or file_id < 1 or file_id > MAX_INT32:
             deny_forbidden(conn, member, "file_write", target, request)
         with conn.cursor() as cur:
             cur.execute(

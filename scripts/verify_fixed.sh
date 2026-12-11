@@ -138,7 +138,10 @@ TOK_S="$(read_token "$TMP_DIR/login_s.json")"
 TOK_V="$(read_token "$TMP_DIR/login_v.json")"
 
 # セッショントークンは平文で保管せず SHA-256 で保管する
-stored="$(psql_q "SELECT count(*) FILTER (WHERE token_sha256 = encode(sha256(convert_to('${TOK_Y}', 'UTF8')), 'hex')) || ':' || count(*) FILTER (WHERE token_sha256 = '${TOK_Y}') FROM lab_sessions;")"
+stored="$(docker compose exec -T db psql -U postgres -d remote_lab -t -A -v ON_ERROR_STOP=1 -v tok="$TOK_Y" <<'SQL'
+SELECT count(*) FILTER (WHERE token_sha256 = encode(sha256(convert_to(:'tok', 'UTF8')), 'hex')) || ':' || count(*) FILTER (WHERE token_sha256 = :'tok') FROM lab_sessions;
+SQL
+)"
 [[ "$stored" == "1:0" ]] || fail "session token is not stored as SHA-256 only (got ${stored})"
 echo "PASS [1]: password-only / wrong OTP / wrong password / retired / vendor-without-OTP -> 401 (same body); 3 MFA logins -> 200; token stored hashed."
 
