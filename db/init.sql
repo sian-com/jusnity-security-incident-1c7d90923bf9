@@ -1,13 +1,26 @@
--- 教材用の架空データベース初期化スクリプト（main：脆弱構成）
+-- 教材用の架空データベース初期化スクリプト（solution：最小権限・セッショントークンのハッシュ保管・追記専用の監査ログ）
 -- 社外からのリモート接続（VPN 相当）で入った利用者が、社内のファイル共有（部門別の共有フォルダ）を読み書きする構成を模した最小のデモ。
 -- 氏名・住所・電話・メールはすべて架空データ。
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 設定不備：アプリ接続ロールが SUPERUSER（侵入されたアプリからDB全体・監査ログ・バックアップ鍵まで操作できる）
-CREATE ROLE lab_app WITH LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+-- アプリ接続ロールは SUPERUSER にせず、必要な表・列・操作だけを末尾で許可する
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
 
--- リモート接続アカウント（totp_secret は登録済みだが、main のログイン処理では照合されない）
+REVOKE ALL ON DATABASE remote_lab FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE remote_lab TO lab_app;
+GRANT USAGE ON SCHEMA public TO lab_app;
+
+-- リモート接続アカウント（solution のログインはパスワード・totp_secret によるワンタイムパスワード・account_status をすべて確かめる）
 CREATE TABLE lab_accounts (
     account_id INTEGER PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
@@ -24,14 +37,15 @@ INSERT INTO lab_accounts (account_id, username, display_name, group_name, accoun
     (3, 'retired.suzuki', '鈴木 一郎（2025年退職）',     'staff_sales', 'retired', crypt('demo-pass-retired', gen_salt('bf', 8)), 'LABDEMORETIRED23'),
     (4, 'vendor.maint',   '高橋 健一（協力会社・保守）', 'vendor',      'active',  crypt('demo-pass-vendor',  gen_salt('bf', 8)), 'LABDEMOVENDOR234');
 
+-- セッショントークンは SHA-256 のハッシュだけを保管する
 CREATE TABLE lab_sessions (
-    session_token TEXT PRIMARY KEY,
+    token_sha256 TEXT PRIMARY KEY CHECK (char_length(token_sha256) = 64),
     account_id INTEGER NOT NULL REFERENCES lab_accounts(account_id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL
 );
 
--- 部門別の共有フォルダと、グループごとのアクセス権（表はあるが main のアプリは参照しない）
+-- 部門別の共有フォルダと、グループごとのアクセス権（solution のアプリはすべての共有操作でこの表を確かめる）
 CREATE TABLE lab_shares (
     share_name TEXT PRIMARY KEY,
     description TEXT NOT NULL
@@ -76,7 +90,7 @@ INSERT INTO lab_files (file_id, share_name, file_name, content) VALUES
     (302, 'hr_confidential', 'welfare_records.csv',
      E'社員番号,氏名,住所,電話,福利厚生（架空）\nE-0002,佐藤 花子,東京都サンプル区4-5-6,090-0000-0012,社宅入居（架空データ）');
 
--- バックアップの暗号鍵（アプリから参照する必要のない内部情報）
+-- バックアップの暗号鍵（アプリから参照する必要のない内部情報。lab_app には権限を与えない）
 CREATE TABLE lab_backup_keys (
     key_id INTEGER PRIMARY KEY,
     key_label TEXT NOT NULL,
@@ -86,13 +100,24 @@ CREATE TABLE lab_backup_keys (
 INSERT INTO lab_backup_keys (key_id, key_label, key_material) VALUES
     (1, 'nightly-backup', 'demo-backup-key-not-real-0001');
 
--- 監査ログ（main では成功したログインしか記録されず、アプリから削除もできる）
+-- 監査ログ（lab_app は INSERT だけ。参照・更新・削除・TRUNCATE はできない）
 CREATE TABLE lab_audit_logs (
     log_id BIGSERIAL PRIMARY KEY,
     logged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor_username TEXT,
-    event_kind TEXT NOT NULL,
-    target_ref TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    source_ip TEXT
+    actor_username TEXT CHECK (actor_username IS NULL OR char_length(actor_username) <= 64),
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('remote_login', 'share_list', 'file_list', 'file_read', 'file_write')),
+    target_ref TEXT NOT NULL CHECK (char_length(target_ref) <= 160),
+    decision TEXT NOT NULL CHECK (decision IN (
+        'allowed', 'denied_password', 'denied_mfa', 'denied_disabled', 'denied_unauthenticated', 'denied_forbidden'
+    )),
+    source_ip TEXT CHECK (source_ip IS NULL OR char_length(source_ip) <= 64)
 );
+
+-- 最小権限（ログインの照合・セッション発行・共有の読み書き・監査ログの追記に必要な分だけ）
+GRANT SELECT (account_id, username, display_name, group_name, account_status, password_hash, totp_secret) ON lab_accounts TO lab_app;
+GRANT SELECT, INSERT ON lab_sessions TO lab_app;
+GRANT SELECT ON lab_shares, lab_share_acl TO lab_app;
+GRANT SELECT (file_id, share_name, file_name, content, updated_by, updated_at) ON lab_files TO lab_app;
+GRANT UPDATE (content, updated_by, updated_at) ON lab_files TO lab_app;
+GRANT INSERT ON lab_audit_logs TO lab_app;
+GRANT USAGE ON SEQUENCE lab_audit_logs_log_id_seq TO lab_app;

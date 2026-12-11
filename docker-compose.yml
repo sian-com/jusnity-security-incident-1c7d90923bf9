@@ -1,4 +1,4 @@
-name: jusnity-lab-d204-main
+name: jusnity-lab-d204-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d remote_lab"]
       interval: 2s
@@ -22,9 +24,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：リモート接続ゲートウェイを経由しないバックエンド直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-24721}:8000"
+    # 直通ポートは廃止。ホストへは公開せず、gateway からだけ届く
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +43,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-24720}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
